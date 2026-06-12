@@ -1,0 +1,765 @@
+"""
+MeteoCity Streamlit Dashboard
+City Heat Monitor — Milan & Rome
+
+Role-based access:
+  student / researcher  : Map & Stations, Export CSV
+  ngo                   : Map & Stations, Trend Analysis, Export CSV
+  government            : Map & Stations, Trend Analysis, Statistics, Export CSV
+
+Start:
+  python -m streamlit run dashboard/meteocity_dashboard.py
+Flask must be running on localhost:5000.
+"""
+from datetime import date, timedelta
+
+import folium
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+from streamlit_folium import st_folium
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+API_BASE = "http://localhost:5000"
+
+ROLE_LABELS = {
+    "student":    "Student / Researcher",
+    "researcher": "Student / Researcher",
+    "ngo":        "NGO",
+    "government": "Government",
+    "user":       "User",
+}
+CAN_TREND = {"ngo", "government"}
+CAN_STATS = {"government"}
+
+VAR_LABELS = {
+    "temperature": "Temperature (°C)",
+    "humidity":    "Humidity (%)",
+    "wind_speed":  "Wind Speed (m/s)",
+}
+
+CITY_CENTERS = {"Milan": [45.47, 9.19], "Rome": [41.90, 12.49]}
+
+# ── Page config ────────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="MeteoCity — City Heat Monitor",
+    page_icon="🌡️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# Global UI chrome hiding (applies on all pages).
+st.markdown("""
+<style>
+#MainMenu {visibility: hidden !important;}
+button[data-testid="stBaseButton-header"] {display: none !important;}
+[data-testid="stToolbar"] {display: none !important;}
+header[data-testid="stHeader"] .stDeployButton {display: none !important;}
+footer {visibility: hidden !important;}
+</style>
+""", unsafe_allow_html=True)
+
+# ── Session state ──────────────────────────────────────────────────────────────
+_DEFAULTS = {
+    "logged_in":      False,
+    "token":          None,
+    "role":           None,
+    "username":       None,
+    "analysis_done":  False,
+    "sel_city":       "Milan",
+    "sel_var":        "temperature",
+    "sel_start":      date(2026, 5, 1),
+    "sel_end":        date.today(),
+}
+for _k, _v in _DEFAULTS.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# API HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _auth_headers():
+    return {
+        "Authorization": f"Bearer {st.session_state.token}",
+        "Accept": "application/json",
+    }
+
+
+def _api_get(path, params=None):
+    """Returns (data_dict_or_list, error_str_or_None)."""
+    try:
+        r = requests.get(
+            f"{API_BASE}{path}",
+            headers=_auth_headers(),
+            params={k: v for k, v in (params or {}).items() if v is not None},
+            timeout=20,
+        )
+        if r.ok:
+            return r.json(), None
+        return None, f"HTTP {r.status_code}: {r.text[:300]}"
+    except requests.ConnectionError:
+        return None, "Cannot connect to Flask at localhost:5000 — is the backend running?"
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _post_json(path, body):
+    """Returns requests.Response."""
+    return requests.post(
+        f"{API_BASE}{path}",
+        json=body,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        timeout=10,
+    )
+
+
+# ── Auth ───────────────────────────────────────────────────────────────────────
+
+def do_login(username, password):
+    """Returns error string on failure, None on success."""
+    try:
+        r = _post_json("/auth/login", {"username": username, "password": password})
+        if r.ok:
+            d = r.json()
+            st.session_state.update({
+                "logged_in": True,
+                "token":     d["access_token"],
+                "role":      d.get("role") or d.get("user", {}).get("role", "student"),
+                "username":  d.get("username", username),
+            })
+            return None
+        return r.json().get("error", "Login failed")
+    except requests.ConnectionError:
+        return "Cannot connect to Flask at localhost:5000 — start with: python backend/app.py"
+    except Exception as exc:
+        return str(exc)
+
+
+def do_register(username, password, role):
+    """Returns error string on failure, None on success."""
+    try:
+        r = _post_json("/auth/register", {"username": username, "password": password, "role": role})
+        if r.ok:
+            return None
+        return r.json().get("error", "Registration failed")
+    except requests.ConnectionError:
+        return "Cannot connect to Flask at localhost:5000"
+    except Exception as exc:
+        return str(exc)
+
+
+# ── Data fetchers ──────────────────────────────────────────────────────────────
+
+def get_city_id(city_name):
+    data, _ = _api_get("/api/cities")
+    if data:
+        for c in data:
+            if c.get("city_name", "").lower() == city_name.lower():
+                return c["id"]
+    return {"Milan": 1, "Rome": 2}.get(city_name, 1)
+
+
+def fetch_stations(city_name):
+    data, err = _api_get("/api/stations", {"city_name": city_name})
+    if err or not data:
+        return pd.DataFrame(), err
+    df = pd.DataFrame(data)
+    if "station_name" not in df.columns and "name" in df.columns:
+        df["station_name"] = df["name"]
+    return df, None
+
+
+def fetch_observations(city_name, start, end):
+    """Pages through /api/observations. Returns (DataFrame, error_or_None)."""
+    rows, offset, limit = [], 0, 1000
+    end_param = str(end + timedelta(days=1))
+    while True:
+        data, err = _api_get("/api/observations", {
+            "city":   city_name.lower(),
+            "start":  str(start),
+            "end":    end_param,
+            "limit":  limit,
+            "offset": offset,
+        })
+        if err:
+            return pd.DataFrame(), err
+        batch = data.get("observations", [])
+        rows.extend(batch)
+        total = data.get("total", 0)
+        if len(batch) < limit or len(rows) >= total:
+            break
+        offset += limit
+    return pd.DataFrame(rows) if rows else pd.DataFrame(), None
+
+
+def fetch_map_data(city_id):
+    data, _ = _api_get("/api/map_data", {"city_id": city_id})
+    return (data or {}).get("features", [])
+
+
+def fetch_statistics(city_id):
+    data, err = _api_get("/api/statistics", {"city_id": city_id})
+    if err and "403" in str(err):
+        return None, "access_denied"
+    return data, err
+
+
+# ── Folium map helper ──────────────────────────────────────────────────────────
+
+def _make_map(center, zoom=10):
+    """Create a folium Map with the right-side control toolbar hidden."""
+    m = folium.Map(
+        location=center, zoom_start=zoom,
+        tiles="CartoDB positron", control_scale=False,
+    )
+    # CHANGE 4 — hide the Leaflet top-right toolbar (layers / fullscreen icons)
+    m.get_root().html.add_child(folium.Element(
+        "<style>"
+        ".leaflet-control-container .leaflet-top.leaflet-right"
+        "{display:none!important;}"
+        "</style>"
+    ))
+    return m
+
+
+def _marker_color(temp):
+    if temp is None: return "gray"
+    if temp >= 32:   return "red"
+    if temp >= 26:   return "orange"
+    if temp >= 20:   return "green"
+    return "blue"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# LOGIN / REGISTER PAGE
+# ══════════════════════════════════════════════════════════════════════════════
+
+if not st.session_state.logged_in:
+    import base64, pathlib
+
+    def _bg_css(path):
+        data = base64.b64encode(pathlib.Path(path).read_bytes()).decode()
+        ext = pathlib.Path(path).suffix.lstrip(".")
+        return f"data:image/{ext};base64,{data}"
+
+    bg = _bg_css("dashboard/bg.png")
+
+    # CHANGE 1 — deploy/toolbar hiding + background + CHANGE 2 — form styling
+    st.markdown(f"""<style>
+/* ── Hide deploy button, toolbar, menu ── */
+button[data-testid="stBaseButton-header"] {{display: none !important;}}
+[data-testid="stToolbar"] {{display: none !important;}}
+#MainMenu {{visibility: hidden !important;}}
+
+/* ── Background image with dark overlay ── */
+[data-testid="stAppViewContainer"] {{
+    background-image: url("{bg}");
+    background-size: cover;
+    background-position: center;
+    background-attachment: fixed;
+}}
+[data-testid="stAppViewContainer"]::before {{
+    content: "";
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.45);
+    z-index: 0;
+}}
+
+/* ── CHANGE 2: Tab bar ── */
+.stTabs [data-baseweb="tab-list"] {{
+    background: rgba(255,255,255,0.15);
+    border-radius: 10px;
+    padding: 4px;
+}}
+.stTabs [data-baseweb="tab"] {{
+    color: white !important;
+    font-weight: 600;
+}}
+.stTabs [aria-selected="true"] {{
+    background: rgba(255,255,255,0.9) !important;
+    color: #1e3a5f !important;
+    border-radius: 8px;
+}}
+
+/* ── CHANGE 2: Text inputs ── */
+[data-testid="stTextInput"] input {{
+    background: rgba(255,255,255,0.92) !important;
+    color: #1e3a5f !important;
+    font-weight: 500;
+    border-radius: 8px;
+}}
+[data-testid="stTextInput"] label {{
+    color: white !important;
+    font-weight: 600;
+    font-size: 1em;
+    text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+}}
+
+/* ── CHANGE 2: Selectbox ── */
+.stSelectbox label {{
+    color: white !important;
+    font-weight: 600;
+    text-shadow: 0 1px 3px rgba(0,0,0,0.8);
+}}
+.stSelectbox [data-baseweb="select"] {{
+    background: rgba(255,255,255,0.92) !important;
+    border-radius: 8px;
+}}
+</style>""", unsafe_allow_html=True)
+
+    _, col, _ = st.columns([1, 2, 1])
+    with col:
+        # CHANGE 3 — white title with strong text-shadow on the dark background
+        st.markdown("""
+        <div style="text-align:center;padding:32px 0 8px;">
+            <h1 style="font-size:2.4rem;margin-bottom:6px;
+                       color:white;
+                       text-shadow:0 2px 8px rgba(0,0,0,0.9);
+                       font-weight:800;">
+                🌡️ MeteoCity
+            </h1>
+            <p style="color:rgba(255,255,255,0.88);margin:0;font-size:1.1em;
+                      text-shadow:0 1px 4px rgba(0,0,0,0.8);">
+                City Heat Monitor &mdash; Milan &amp; Rome
+            </p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        # CHANGE 4 — role info card
+        st.markdown("""
+        <div style="background:rgba(255,255,255,0.15);
+                    border:1px solid rgba(255,255,255,0.3);
+                    border-radius:16px;
+                    padding:1.2rem 1.5rem;
+                    margin:12px 0 16px 0;
+                    color:white;">
+            <p style="margin:0 0 10px 0;font-weight:700;font-size:0.95em;
+                      letter-spacing:0.04em;opacity:0.9;">
+                📍 Cities: Milan &amp; Rome
+            </p>
+            <table style="width:100%;border-collapse:collapse;font-size:0.88em;">
+                <thead>
+                    <tr style="border-bottom:1px solid rgba(255,255,255,0.3);">
+                        <th style="text-align:left;padding:4px 8px 6px 0;opacity:0.75;font-weight:600;">Role</th>
+                        <th style="text-align:left;padding:4px 0 6px 8px;opacity:0.75;font-weight:600;">Access</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td style="padding:5px 8px 5px 0;white-space:nowrap;">🎓 Student / Researcher</td>
+                        <td style="padding:5px 0 5px 8px;opacity:0.9;">Map &amp; Stations &nbsp;·&nbsp; Query &amp; Filter &nbsp;·&nbsp; Export CSV</td>
+                    </tr>
+                    <tr style="background:rgba(255,255,255,0.07);">
+                        <td style="padding:5px 8px 5px 0;white-space:nowrap;">🌿 NGO</td>
+                        <td style="padding:5px 0 5px 8px;opacity:0.9;">Map &nbsp;·&nbsp; Query &nbsp;·&nbsp; Trend Analysis &nbsp;·&nbsp; Export CSV</td>
+                    </tr>
+                    <tr>
+                        <td style="padding:5px 8px 5px 0;white-space:nowrap;">🏛️ Government Official</td>
+                        <td style="padding:5px 0 5px 8px;opacity:0.9;">All features &nbsp;·&nbsp; + Statistics Dashboard</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+        """, unsafe_allow_html=True)
+
+        tab_login, tab_register = st.tabs(["🔑 Login", "📝 Register"])
+
+        with tab_login:
+            # dummy hidden password field — suppresses Chrome autofill popup
+            st.markdown(
+                '<input type="password" style="display:none" autocomplete="new-password"/>',
+                unsafe_allow_html=True,
+            )
+            with st.form("login_form", clear_on_submit=False):
+                uname = st.text_input("Username", placeholder="e.g. testuser")
+                pwd   = st.text_input("Password", type="password")
+                submitted = st.form_submit_button(
+                    "Login", use_container_width=True, type="primary"
+                )
+            if submitted:
+                if uname and pwd:
+                    err = do_login(uname.strip(), pwd)
+                    if err:
+                        st.error(f"**Login failed:** {err}")
+                    else:
+                        st.rerun()
+                else:
+                    st.warning("Please enter username and password.")
+
+        with tab_register:
+            # dummy hidden password field — suppresses Chrome autofill popup
+            st.markdown(
+                '<input type="password" style="display:none" autocomplete="new-password"/>',
+                unsafe_allow_html=True,
+            )
+            roles = ["student", "ngo", "government"]
+            with st.form("register_form", clear_on_submit=True):
+                r_uname = st.text_input("Username", key="reg_uname")
+                r_pwd   = st.text_input("Password (min 6 chars)", type="password", key="reg_pwd")
+                r_role  = st.selectbox(
+                    "Role", options=roles,
+                    format_func=lambda x: ROLE_LABELS.get(x, x),
+                    key="reg_role",
+                )
+                r_submitted = st.form_submit_button("Register", use_container_width=True)
+            if r_submitted:
+                if r_uname and r_pwd:
+                    err = do_register(r_uname.strip(), r_pwd, r_role)
+                    if err:
+                        st.error(f"**Registration failed:** {err}")
+                    else:
+                        st.success("✅ Registered! You can now log in.")
+                else:
+                    st.warning("Please fill in all fields.")
+
+    st.stop()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DASHBOARD (logged in)
+# ══════════════════════════════════════════════════════════════════════════════
+
+role = st.session_state.role or "student"
+
+# ── Sidebar ────────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.markdown(f"**👤 {st.session_state.username}**")
+    st.caption(ROLE_LABELS.get(role, role))
+    if st.button("Logout", use_container_width=True):
+        for k in _DEFAULTS:
+            st.session_state[k] = _DEFAULTS[k]
+        st.rerun()
+
+    st.divider()
+    st.markdown("### 🔍 Filters")
+
+    city = st.selectbox("City", ["Milan", "Rome"],
+                        index=["Milan", "Rome"].index(st.session_state.sel_city))
+    var  = st.selectbox(
+        "Variable",
+        ["temperature", "humidity", "wind_speed"],
+        format_func=lambda x: VAR_LABELS[x],
+        index=["temperature", "humidity", "wind_speed"].index(st.session_state.sel_var),
+    )
+    start = st.date_input("From", value=st.session_state.sel_start,
+                          max_value=date.today())
+    end   = st.date_input("To",   value=st.session_state.sel_end,
+                          max_value=date.today())
+
+    if start > end:
+        st.error("'From' date must be before 'To' date.")
+        st.stop()
+
+    run = st.button("Show Analysis", type="primary", use_container_width=True)
+    if run:
+        st.session_state.analysis_done = True
+        st.session_state.sel_city  = city
+        st.session_state.sel_var   = var
+        st.session_state.sel_start = start
+        st.session_state.sel_end   = end
+
+
+# ── Header ─────────────────────────────────────────────────────────────────────
+st.title("🌡️ MeteoCity — City Heat Monitor")
+st.caption("Milan & Rome Weather Station Dashboard")
+
+# CHANGE 6 — Before "Show Analysis" is clicked, show a default station map
+# for the selected city using gray markers (no observation data needed).
+if not st.session_state.analysis_done:
+    st.markdown(f"### Stations in {city}")
+    st.caption("Select filters in the sidebar and click **Show Analysis** to load charts.")
+
+    _def_stations, _ = fetch_stations(city)
+    _dm = _make_map(CITY_CENTERS.get(city, [45.47, 9.19]), zoom=10)
+
+    if not _def_stations.empty:
+        for _, _row in _def_stations.iterrows():
+            _sname = str(_row.get("station_name", _row.get("station_id", "")))
+            folium.CircleMarker(
+                location=[_row["latitude"], _row["longitude"]],
+                radius=13, color="gray", fill=True, fill_opacity=0.65,
+                tooltip=_sname,
+                popup=folium.Popup(
+                    f"<b>{_sname}</b><br>{_row.get('city_name', city)}<br>"
+                    f"Lat: {_row['latitude']:.4f}, Lon: {_row['longitude']:.4f}",
+                    max_width=200,
+                ),
+            ).add_to(_dm)
+    else:
+        st.caption("(Station data unavailable — check that Flask is running.)")
+
+    st_folium(_dm, height=480, returned_objects=[])
+    st.stop()
+
+# Use persisted filter values so switching tabs doesn't lose context
+city      = st.session_state.sel_city
+var       = st.session_state.sel_var
+start     = st.session_state.sel_start
+end       = st.session_state.sel_end
+var_label = VAR_LABELS[var]
+
+st.markdown(
+    f"**City:** {city} &nbsp;|&nbsp; **Variable:** {var_label} &nbsp;|&nbsp; "
+    f"**Period:** {start} → {end}"
+)
+st.divider()
+
+
+# ── Load data ──────────────────────────────────────────────────────────────────
+with st.spinner(f"Loading data for {city} ({start} – {end})…"):
+    city_id              = get_city_id(city)
+    df_stations, st_err  = fetch_stations(city)
+    df_obs, obs_err      = fetch_observations(city, start, end)
+    features             = fetch_map_data(city_id)
+
+if obs_err:
+    st.error(f"**Could not load observations:** {obs_err}")
+    st.stop()
+
+if df_obs.empty:
+    st.warning(f"No observations found for {city} between {start} and {end}.")
+    st.stop()
+
+df_obs["obs_timestamp"] = pd.to_datetime(df_obs["obs_timestamp"], utc=True)
+df_obs = df_obs.sort_values("obs_timestamp")
+
+if "station_name" not in df_obs.columns:
+    if not df_stations.empty and "station_name" in df_stations.columns:
+        nm = df_stations.set_index("station_id")["station_name"].to_dict()
+        df_obs["station_name"] = df_obs["station_id"].map(nm).fillna(df_obs["station_id"])
+    else:
+        df_obs["station_name"] = df_obs["station_id"]
+
+
+# ── Build tabs based on role ──────────────────────────────────────────────────
+tab_names = ["🗺️ Map & Stations"]
+if role in CAN_TREND:
+    tab_names.append("📈 Trend Analysis")
+if role in CAN_STATS:
+    tab_names.append("📊 Statistics")
+tab_names.append("⬇️ Export CSV")
+
+tabs    = st.tabs(tab_names)
+tab_idx = {name: i for i, name in enumerate(tab_names)}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB: Map & Stations (all roles)
+# ══════════════════════════════════════════════════════════════════════════════
+with tabs[tab_idx["🗺️ Map & Stations"]]:
+    st.subheader(f"Weather Stations — {city}")
+
+    # CHANGE 4 — _make_map() creates the map with the right-side toolbar hidden.
+    m = _make_map(CITY_CENTERS.get(city, [45.47, 9.19]))
+
+    for feat in features:
+        lon, lat = feat["geometry"]["coordinates"]
+        p        = feat["properties"]
+        t        = p.get("temperature")
+        h        = p.get("humidity")
+        w        = p.get("wind_speed")
+        t_s      = f"{t:.1f}°C"   if t is not None else "N/A"
+        h_s      = f"{h:.0f}%"    if h is not None else "N/A"
+        w_s      = f"{w:.1f} m/s" if w is not None else "N/A"
+
+        folium.CircleMarker(
+            location=[lat, lon], radius=13,
+            color=_marker_color(t), fill=True, fill_opacity=0.82,
+            popup=folium.Popup(
+                f"<b>{p['name']}</b><br>{p['city']}<br>"
+                f"🌡 {t_s} &nbsp;|&nbsp; 💧 {h_s} &nbsp;|&nbsp; 💨 {w_s}<br>"
+                f"<small>Updated: {p.get('last_updated', 'N/A')}</small>",
+                max_width=240,
+            ),
+            tooltip=f"{p['name']} — {t_s}",
+        ).add_to(m)
+
+    legend = """
+    <div style="position:fixed;bottom:28px;left:28px;background:white;
+    padding:10px 14px;border-radius:8px;border:1px solid #ddd;font-size:12px;
+    box-shadow:0 2px 8px rgba(0,0,0,0.12);z-index:9999;line-height:2.0;">
+    <b>Temperature</b><br>
+    <span style="color:red;font-size:16px;">●</span> ≥32°C — Hot<br>
+    <span style="color:orange;font-size:16px;">●</span> 26–31°C — Warm<br>
+    <span style="color:green;font-size:16px;">●</span> 20–25°C — Mild<br>
+    <span style="color:#2c7be5;font-size:16px;">●</span> &lt;20°C — Cool<br>
+    <span style="color:gray;font-size:16px;">●</span> No data
+    </div>"""
+    m.get_root().html.add_child(folium.Element(legend))
+
+    st_folium(m, height=500, returned_objects=[])
+
+    if not df_stations.empty:
+        st.subheader("Station Details")
+        show = [c for c in ["station_name", "station_id", "latitude",
+                             "longitude", "elevation", "city_name"]
+                if c in df_stations.columns]
+        st.dataframe(df_stations[show], use_container_width=True, hide_index=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB: Trend Analysis (ngo + government)
+# ══════════════════════════════════════════════════════════════════════════════
+if "📈 Trend Analysis" in tab_idx:
+    with tabs[tab_idx["📈 Trend Analysis"]]:
+        st.subheader(f"Trend Analysis — {var_label}")
+
+        df_v = df_obs.dropna(subset=[var]).copy()
+
+        if df_v.empty:
+            st.info(f"No {var_label} data in this period.")
+        else:
+            # ── Time-series + 24h moving average ─────────────────────────────
+            st.markdown("##### Hourly Readings + 24h Moving Average")
+            pal    = px.colors.qualitative.Set2
+            fig_ts = go.Figure()
+            for i, (sid, grp) in enumerate(df_v.groupby("station_name")):
+                g    = grp.set_index("obs_timestamp").sort_index()
+                col  = pal[i % len(pal)]
+                ma24 = g[var].rolling("24h", min_periods=1).mean()
+                fig_ts.add_trace(go.Scatter(
+                    x=g.index, y=g[var],
+                    name=f"{sid} (raw)", mode="lines",
+                    line=dict(color=col, width=1), opacity=0.22, legendgroup=sid,
+                ))
+                fig_ts.add_trace(go.Scatter(
+                    x=g.index, y=ma24,
+                    name=f"{sid} (24h avg)", mode="lines",
+                    line=dict(color=col, width=2.5), legendgroup=sid,
+                ))
+            fig_ts.update_layout(
+                template="plotly_white", hovermode="x unified", height=420,
+                margin=dict(t=30, b=40, l=60, r=20),
+                yaxis_title=var_label,
+                legend=dict(orientation="h", y=1.06, xanchor="right", x=1),
+            )
+            # CHANGE 3 — remove Plotly toolbar
+            st.plotly_chart(fig_ts, use_container_width=True,
+                            config={"displayModeBar": False})
+
+            # ── Monthly bar chart ─────────────────────────────────────────────
+            st.markdown("##### Monthly Average")
+            df_v["month"] = df_v["obs_timestamp"].dt.to_period("M").astype(str)
+            monthly = (
+                df_v.groupby(["month", "station_name"])[var]
+                .mean().reset_index()
+            )
+            fig_bar = px.bar(
+                monthly, x="month", y=var, color="station_name",
+                barmode="group", template="plotly_white",
+                labels={"month": "Month", var: var_label, "station_name": "Station"},
+                height=360,
+            )
+            fig_bar.update_layout(
+                margin=dict(t=30, b=40, l=60, r=20),
+                legend=dict(orientation="h", y=1.06, xanchor="right", x=1),
+            )
+            # CHANGE 3 — remove Plotly toolbar
+            st.plotly_chart(fig_bar, use_container_width=True,
+                            config={"displayModeBar": False})
+
+            # ── Histogram ─────────────────────────────────────────────────────
+            st.markdown(f"##### Distribution of {var_label}")
+            fig_hist = px.histogram(
+                df_v, x=var, color="station_name", nbins=40,
+                template="plotly_white", opacity=0.70, barmode="overlay",
+                labels={var: var_label, "station_name": "Station"},
+                height=340,
+            )
+            fig_hist.update_layout(
+                margin=dict(t=30, b=40, l=60, r=20),
+                legend=dict(orientation="h", y=1.06, xanchor="right", x=1),
+            )
+            # CHANGE 3 — remove Plotly toolbar
+            st.plotly_chart(fig_hist, use_container_width=True,
+                            config={"displayModeBar": False})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB: Statistics (government only)
+# CHANGE 1 — Box plot removed from this section entirely.
+# ══════════════════════════════════════════════════════════════════════════════
+if "📊 Statistics" in tab_idx:
+    with tabs[tab_idx["📊 Statistics"]]:
+        st.subheader(f"Statistics — {city}")
+
+        stats, stats_err = fetch_statistics(city_id)
+
+        if stats_err == "access_denied":
+            st.error("Access denied — Statistics require Government role.")
+        elif stats_err:
+            st.error(f"Statistics error: {stats_err}")
+        elif stats:
+            def _v(d, k, unit=""):
+                val = d.get(k)
+                return f"{val:.2f}{unit}" if val is not None else "N/A"
+
+            temp_d = stats.get("temperature", {})
+            hum_d  = stats.get("humidity",    {})
+            wind_d = stats.get("wind_speed",  {})
+            total  = stats.get("total_observations", 0)
+
+            st.markdown("**Temperature (°C)**")
+            c1, c2, c3, c4, c5 = st.columns(5)
+            c1.metric("Mean",    _v(temp_d, "avg", "°C"))
+            c2.metric("Max",     _v(temp_d, "max", "°C"))
+            c3.metric("Min",     _v(temp_d, "min", "°C"))
+            c4.metric("Std Dev", _v(temp_d, "std", "°C"))
+            c5.metric("Records", f"{total:,}")
+
+            st.markdown("**Humidity (%)**")
+            c1, c2, c3, c4, _ = st.columns(5)
+            c1.metric("Mean",    _v(hum_d,  "avg", "%"))
+            c2.metric("Max",     _v(hum_d,  "max", "%"))
+            c3.metric("Min",     _v(hum_d,  "min", "%"))
+            c4.metric("Std Dev", _v(hum_d,  "std", "%"))
+
+            st.markdown("**Wind Speed (m/s)**")
+            c1, _, _, _, _ = st.columns(5)
+            c1.metric("Mean", _v(wind_d, "avg", " m/s"))
+
+            if stats.get("per_station"):
+                st.divider()
+                st.markdown("**Per-Station Breakdown**")
+                df_ps = pd.DataFrame(stats["per_station"])
+                st.dataframe(df_ps, use_container_width=True, hide_index=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB: Export CSV (all roles)
+# ══════════════════════════════════════════════════════════════════════════════
+with tabs[tab_idx["⬇️ Export CSV"]]:
+    st.subheader("Export Data as CSV")
+
+    export_cols = [c for c in
+                   ["obs_timestamp", "station_id", "station_name",
+                    "temperature", "humidity", "wind_speed"]
+                   if c in df_obs.columns]
+    df_export = df_obs[export_cols].copy()
+    n_rows    = len(df_export)
+
+    st.info(
+        f"**{n_rows:,} observations** ready — "
+        f"{city} | {start} → {end}",
+        icon="📦",
+    )
+
+    csv_bytes = df_export.to_csv(index=False).encode("utf-8")
+
+    st.download_button(
+        label=f"⬇️  Download CSV  ({n_rows:,} rows)",
+        data=csv_bytes,
+        file_name=f"meteocity_{city.lower()}_{start}_{end}.csv",
+        mime="text/csv",
+        type="primary",
+        use_container_width=True,
+    )
+
+    st.divider()
+    st.markdown("**Preview — first 30 rows**")
+    st.dataframe(df_export.head(30), use_container_width=True, hide_index=True)
