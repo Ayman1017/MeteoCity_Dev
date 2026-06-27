@@ -314,12 +314,26 @@ def _make_map(center, zoom=10):
     return m
 
 
-def _marker_color(temp):
-    if temp is None: return "gray"
-    if temp >= 32:   return "red"
-    if temp >= 26:   return "orange"
-    if temp >= 20:   return "green"
-    return "blue"
+def _marker_color(value, variable="temperature"):
+    if value is None:
+        return "gray"
+    if variable == "temperature":
+        if value >= 32: return "red"
+        if value >= 26: return "orange"
+        if value >= 20: return "green"
+        return "blue"
+    if variable == "humidity":
+        if value >= 80: return "red"
+        if value >= 60: return "orange"
+        if value >= 40: return "green"
+        return "blue"
+    if variable == "wind_speed":
+        kmh = value * 3.6  # stored as m/s, thresholds are km/h
+        if kmh >= 50: return "red"
+        if kmh >= 30: return "orange"
+        if kmh >= 10: return "green"
+        return "blue"
+    return "gray"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -673,6 +687,16 @@ with tabs[tab_idx["🗺️ Map & Stations"]]:
     # CHANGE 4 — _make_map() creates the map with the right-side toolbar hidden.
     m = _make_map(CITY_CENTERS.get(city, [45.47, 9.19]))
 
+    # Most recent observation per station within the selected date range, from df_obs.
+    _latest_by_sid = {}
+    if not df_obs.empty:
+        _latest_by_sid = (
+            df_obs.sort_values("obs_timestamp")
+            .groupby("station_id")
+            .last()[["temperature", "humidity", "wind_speed"]]
+            .to_dict("index")
+        )
+
     for feat in features:
         lon, lat = feat["geometry"]["coordinates"]
         p        = feat["properties"]
@@ -683,29 +707,63 @@ with tabs[tab_idx["🗺️ Map & Stations"]]:
         h_s      = f"{h:.0f}%"    if h is not None else "N/A"
         w_s      = f"{w:.1f} m/s" if w is not None else "N/A"
 
+        _sid      = p.get("station_id")
+        _obs_row  = _latest_by_sid.get(_sid, {})
+        _mv       = _obs_row.get(var) if _obs_row else {"temperature": t, "humidity": h, "wind_speed": w}.get(var, t)
+        _active_s = (
+            f"{_mv:.1f}°C"   if var == "temperature" and _mv is not None else
+            f"{_mv:.0f}%"    if var == "humidity"    and _mv is not None else
+            f"{_mv:.1f} m/s" if var == "wind_speed"  and _mv is not None else
+            {"temperature": t_s, "humidity": h_s, "wind_speed": w_s}.get(var, t_s)
+        )
         folium.CircleMarker(
             location=[lat, lon], radius=13,
-            color=_marker_color(t), fill=True, fill_opacity=0.82,
+            color=_marker_color(_mv, var), fill=True, fill_opacity=0.82,
             popup=folium.Popup(
                 f"<b>{p['name']}</b><br>{p['city']}<br>"
                 f"🌡 {t_s} &nbsp;|&nbsp; 💧 {h_s} &nbsp;|&nbsp; 💨 {w_s}<br>"
                 f"<small>Updated: {p.get('last_updated', 'N/A')}</small>",
                 max_width=240,
             ),
-            tooltip=f"{p['name']} — {t_s}",
+            tooltip=f"{p['name']} — {_active_s}",
         ).add_to(m)
 
-    legend = """
-    <div style="position:fixed;bottom:28px;left:28px;background:white;
-    padding:10px 14px;border-radius:8px;border:1px solid #ddd;font-size:12px;
-    box-shadow:0 2px 8px rgba(0,0,0,0.12);z-index:9999;line-height:2.0;">
-    <b>Temperature</b><br>
-    <span style="color:red;font-size:16px;">●</span> ≥32°C — Hot<br>
-    <span style="color:orange;font-size:16px;">●</span> 26–31°C — Warm<br>
-    <span style="color:green;font-size:16px;">●</span> 20–25°C — Mild<br>
-    <span style="color:#2c7be5;font-size:16px;">●</span> &lt;20°C — Cool<br>
-    <span style="color:gray;font-size:16px;">●</span> No data
-    </div>"""
+    _legend_bands = {
+        "temperature": ("Temperature (°C)", [
+            ("red",     "≥32°C",     "Hot"),
+            ("orange",  "26–31°C",   "Warm"),
+            ("green",   "20–25°C",   "Mild"),
+            ("#2c7be5", "&lt;20°C",  "Cool"),
+            ("gray",    "No data",   ""),
+        ]),
+        "humidity": ("Humidity (%)", [
+            ("red",     "≥80%",      "Very Humid"),
+            ("orange",  "60–79%",    "Humid"),
+            ("green",   "40–59%",    "Comfortable"),
+            ("#2c7be5", "&lt;40%",   "Dry"),
+            ("gray",    "No data",   ""),
+        ]),
+        "wind_speed": ("Wind Speed (km/h)", [
+            ("red",     "≥50 km/h",    "Strong"),
+            ("orange",  "30–49 km/h",  "Moderate"),
+            ("green",   "10–29 km/h",  "Light"),
+            ("#2c7be5", "&lt;10 km/h", "Calm"),
+            ("gray",    "No data",     ""),
+        ]),
+    }
+    _ltitle, _lbands = _legend_bands.get(var, _legend_bands["temperature"])
+    _rows = "".join(
+        f'<span style="color:{c};font-size:16px;">●</span> {rng} — {lbl}<br>'
+        if lbl else
+        f'<span style="color:{c};font-size:16px;">●</span> {rng}<br>'
+        for c, rng, lbl in _lbands
+    )
+    legend = (
+        '<div style="position:fixed;bottom:28px;left:28px;background:white;'
+        'padding:10px 14px;border-radius:8px;border:1px solid #ddd;font-size:12px;'
+        'box-shadow:0 2px 8px rgba(0,0,0,0.12);z-index:9999;line-height:2.0;">'
+        f'<b>{_ltitle}</b><br>{_rows}</div>'
+    )
     m.get_root().html.add_child(folium.Element(legend))
 
     st_folium(m, height=500, returned_objects=[])
@@ -732,19 +790,7 @@ if "📈 Trend Analysis" in tab_idx:
             st.info(f"No {var_label} data in this period.")
         else:
             # ── Time-series + 24h moving average ─────────────────────────────
-            _col1, _col2 = st.columns([3, 1])
-            with _col1:
-                st.markdown("##### Hourly Readings + 24h Moving Average")
-            with _col2:
-                st.markdown("<div style='margin-top:1.15rem'></div>", unsafe_allow_html=True)
-                if not df_obs.empty and "is_synthetic" in df_obs.columns:
-                    _synth = df_obs["is_synthetic"]
-                    if _synth.all():
-                        st.error("🔴 MOCK")
-                    elif not _synth.any():
-                        st.success("🟢 LIVE")
-                    else:
-                        st.warning("🟡 MIXED")
+            st.markdown("##### Hourly Readings + 24h Moving Average")
             pal    = px.colors.qualitative.Set2
             fig_ts = go.Figure()
             for i, (sid, grp) in enumerate(df_v.groupby("station_name")):
